@@ -1443,6 +1443,10 @@ Coercion simpl_of_mem {T} mp := SimplPred (fun x : T => in_mem x mp).
 Lemma sub_refl T (mp : mem_pred T) : sub_mem mp mp. Proof. by []. Qed.
 Arguments sub_refl {T mp} [x] mp_x.
 
+Lemma sub_trans T (mp mq mr : mem_pred T) :
+  sub_mem mp mq -> sub_mem mq mr -> sub_mem mp mr.
+Proof. by move=> pq qr x /pq /qr. Qed.
+
 (**
  It is essential to interlock the production of the Mem constructor inside
  the branch of the predType match, to ensure that unifying mem A with
