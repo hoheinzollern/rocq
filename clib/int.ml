@@ -91,10 +91,10 @@ struct
 end
 
 module List = struct
-  let mem = List.memq
-  let assoc = List.assq
-  let mem_assoc = List.mem_assq
-  let remove_assoc = List.remove_assq
+  let mem x l = List.memq x l
+  let assoc x l = List.assq x l
+  let mem_assoc x l = List.mem_assq x l
+  let remove_assoc x l = List.remove_assq x l
 end
 
 let min (i : int) j = if i < j then i else j

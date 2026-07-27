@@ -117,21 +117,22 @@ module Q : QArith with module Z = Z = struct
     if 0 <= y then z_res else Q.inv z_res
 
   include Q
+  let compare x y = Q.compare x y
 
   let two = Q.(of_int 2)
   let ten = Q.(of_int 10)
 
   module Notations = struct
-    let ( // ) = Q.div
-    let ( +/ ) = Q.add
-    let ( -/ ) = Q.sub
-    let ( */ ) = Q.mul
-    let ( =/ ) = Q.equal
+    let ( // ) x y = Q.div x y
+    let ( +/ ) x y = Q.add x y
+    let ( -/ ) x y = Q.sub x y
+    let ( */ ) x y = Q.mul x y
+    let ( =/ ) x y = Q.equal x y
     let ( <>/ ) x y = not (Q.equal x y)
-    let ( >/ ) = Q.gt
-    let ( >=/ ) = Q.geq
-    let ( </ ) = Q.lt
-    let ( <=/ ) = Q.leq
+    let ( >/ ) x y = Q.gt x y
+    let ( >=/ ) x y = Q.geq x y
+    let ( </ ) x y = Q.lt x y
+    let ( <=/ ) x y = Q.leq x y
   end
 
   (* XXX: review / improve *)
