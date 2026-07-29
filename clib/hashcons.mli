@@ -86,6 +86,12 @@ module MakeRec (X : HashconsedRecType) : (S with type t = X.t)
     functor. *)
 
 val simple_hcons : ('u -> 'tab) -> ('tab -> 't -> 'v) -> 'u -> 't -> 'v
+
+(** Route [simple_hcons] tables through domain-local storage (true) or the
+    shared per-closure table (false, default). Must be true whenever more than
+    one domain may hashcons concurrently. *)
+val set_dls_mode : bool -> unit
+val dls_mode_enabled : unit -> bool
 (** Typically used as [let hcons = simple_hcons H.generate H.hcons ()] where [H] is of type [S]. *)
 
 (** {6 Hashconsing of usual structures} *)

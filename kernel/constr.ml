@@ -1200,11 +1200,22 @@ module HashsetTerm =
 module HashsetTermArray =
   Hashset.Make(struct type t = constr array let eq = array_eqeq end)
 
-let term_table = HashsetTerm.create 19991
-(* The associative table to hashcons terms. *)
+(* The associative tables to hashcons terms and term arrays. Shared tables
+   while single-domain; domain-local instances in parallel sections (see
+   Hashcons.set_dls_mode) since Hashset resize is not concurrency-safe. *)
+let term_table_shared = HashsetTerm.create 19991
+let term_table_dls : HashsetTerm.t Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> HashsetTerm.create 19991)
+let term_table () =
+  if Hashcons.dls_mode_enabled () then Domain.DLS.get term_table_dls
+  else term_table_shared
 
-let term_array_table = HashsetTermArray.create 4999
-(* The associative table to hashcons term arrays. *)
+let term_array_table_shared = HashsetTermArray.create 4999
+let term_array_table_dls : HashsetTermArray.t Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> HashsetTermArray.create 4999)
+let term_array_table () =
+  if Hashcons.dls_mode_enabled () then Domain.DLS.get term_array_table_dls
+  else term_array_table_shared
 
 open Hashset.Combine
 
@@ -1457,7 +1468,7 @@ and sh_invert civ iv = match civ, iv with
 
 and sh_rec_main t =
   let (h, y) = hash_term t in
-  (h, HashsetTerm.repr h (T y) term_table)
+  (h, HashsetTerm.repr h (T y) (term_table ()))
 
 and sh_rec t =
   incr steps;
@@ -1473,7 +1484,7 @@ and sh_rec t =
 
 and hash_term_array ct t =
   let h, ct = hashcons_array2 sh_rec ct t in
-  (h, HashsetTermArray.repr h ct term_array_table)
+  (h, HashsetTermArray.repr h ct (term_array_table ()))
 
 let hcons t = NewProfile.profile "Constr.hcons" (fun () -> sh_rec t) ()
 
@@ -1482,7 +1493,7 @@ let hcons t =
   let t = hcons t in
   dbg Pp.(fun () ->
       let open Hashset in
-      let stats = HashsetTerm.stats term_table in
+      let stats = HashsetTerm.stats term_table_shared in
       v 0 (
         str "via hconstr = " ++ bool via_hconstr ++ spc() ++
         str "steps = " ++ int !steps ++ spc() ++

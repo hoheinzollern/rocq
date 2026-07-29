@@ -99,9 +99,20 @@ end
  * sub-hcons functions. *)
 
 (* For non-recursive types it is quite easy. *)
+(* Parallel-mode switch for the tables below. While false (the default), every
+   hcons closure uses its original shared table directly -- zero overhead, valid
+   because only one domain runs. Callers about to spawn worker domains flip it
+   on, which routes all hashconsing through domain-local tables (uniqueness is a
+   sharing optimization, never a soundness requirement). Flip back after join;
+   spawn/join give the happens-before edges. *)
+let dls_mode = ref false
+let set_dls_mode b = dls_mode := b
+let dls_mode_enabled () = !dls_mode
+
 let simple_hcons h f u =
   let table = h u in
-  fun x -> f table x
+  let key = Domain.DLS.new_key (fun () -> h u) in
+  fun x -> if !dls_mode then f (Domain.DLS.get key) x else f table x
 
 (* Basic hashcons modules for string and obj. Integers do not need be
    hashconsed.  *)
