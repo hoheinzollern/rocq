@@ -13,3 +13,5 @@ val set_indirect_accessor : (Opaqueproof.opaque -> Opaqueproof.opaque_proofterm)
 val check_module : Environ.env -> Names.Cset.t Names.Cmap.t -> Names.ModPath.t -> Mod_declarations.module_body -> Names.Cset.t Names.Cmap.t
 
 exception BadConstant of Names.Constant.t * Pp.t
+
+val drain_deferred : unit -> unit

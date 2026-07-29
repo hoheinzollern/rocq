@@ -26,6 +26,7 @@ let import senv opac clib vmtab digest =
   let env = Modops.add_retroknowledge (Mod_declarations.mod_retroknowledge mb) env in
   let env = Environ.link_vm_library vmtab env in
   let opac = Mod_checking.check_module env opac (Names.ModPath.MPfile dp) mb in
+  let () = Mod_checking.drain_deferred () in
   let (_,senv) = Safe_typing.import clib vmtab digest senv in senv, opac
 
 let import senv opac clib vmtab digest : _ * _ =

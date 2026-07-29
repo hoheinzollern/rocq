@@ -13,6 +13,59 @@ let indirect_accessor : (Opaqueproof.opaque -> Opaqueproof.opaque_proofterm) ref
 
 let set_indirect_accessor f = indirect_accessor := f
 
+(** Experimental parallel checking of opaque proof bodies (OCaml 5 domains).
+    Opaque bodies are validation-only: [Environ.add_constant] uses the declared
+    constant body, so deferring their checks cannot change what later constants
+    observe. Deferred closures perform only pure typing/conversion over
+    persistent [env] values; the mutable opaque table is read at defer time,
+    sequentially. The overall check succeeds only if every deferred task runs
+    to completion without raising. Enabled with ROCQCHK_PAR=<n>. *)
+let par_jobs =
+  match Sys.getenv_opt "ROCQCHK_PAR" with
+  | Some s -> (try max 1 (int_of_string s) with Failure _ -> 1)
+  | None -> 1
+
+let deferred_tasks : (unit -> unit) list ref = ref []
+
+let drain_deferred () =
+  let tasks = !deferred_tasks in
+  let () = deferred_tasks := [] in
+  if List.is_empty tasks then ()
+  else if Int.equal par_jobs 1 then List.iter (fun f -> f ()) tasks
+  else begin
+    let () = Printexc.record_backtrace true in
+    let arr = Array.of_list tasks in
+    let next = Atomic.make 0 in
+    let worker () =
+      let exns = ref [] in
+      let rec loop () =
+        let i = Atomic.fetch_and_add next 1 in
+        if i < Array.length arr then begin
+          (try arr.(i) ()
+           with e ->
+             let bt = Printexc.get_backtrace () in
+             Printf.eprintf "rocqchk-par: deferred task failed: %s\n%s%!"
+               (Printexc.to_string e) bt;
+             exns := e :: !exns);
+          loop ()
+        end
+      in
+      let () = loop () in
+      !exns
+    in
+    let () = Hashcons.set_dls_mode true in
+    let finally () = Hashcons.set_dls_mode false in
+    let exns = Fun.protect ~finally (fun () ->
+        let doms = List.init (par_jobs - 1) (fun _ -> Domain.spawn worker) in
+        let mine = worker () in
+        let others = List.concat_map Domain.join doms in
+        List.append mine others)
+    in
+    match exns with
+    | [] -> ()
+    | e :: _ -> raise e
+  end
+
 let register_opacified_constant env opac kn cb =
   let rec gather_consts s c =
     match Constr.kind c with
@@ -50,9 +103,45 @@ let check_constant_declaration env opac kn cb opacify =
       true, env
   in
   let ty = cb.const_type in
-  let jty = Typeops.infer_type env ty in
-  if not (Sorts.relevance_equal cb.const_relevance (Sorts.relevance_of_sort jty.utj_type))
-  then raise Pp.(BadConstant (kn, str "incorrect const_relevance"));
+  let check_ty env =
+    let jty = Typeops.infer_type env ty in
+    if not (Sorts.relevance_equal cb.const_relevance (Sorts.relevance_of_sort jty.utj_type))
+    then raise Pp.(BadConstant (kn, str "incorrect const_relevance"))
+  in
+  match cb.const_body with
+  | OpaqueDef o when par_jobs > 1 && not opacify ->
+    (* Read the opaque table sequentially; defer the pure typing work. *)
+    let c, u = !indirect_accessor o in
+    let benv = match u, cb.const_universes with
+      | Opaqueproof.PrivateMonomorphic (), Monomorphic -> env
+      | Opaqueproof.PrivatePolymorphic local, Polymorphic _ ->
+        push_subgraph local env
+      | _ -> assert false
+    in
+    let task () =
+      let () = check_ty env in
+      let j = Typeops.infer benv c in
+      match conv_leq benv j.uj_type ty with
+      | Result.Ok () -> ()
+      | Result.Error () -> Type_errors.error_actual_type benv j ty
+    in
+    let () = deferred_tasks := task :: !deferred_tasks in
+    opac
+  | Def c when par_jobs > 1 && not opacify ->
+    (* Transparent bodies are validation-only too: the environment always
+       receives the declared [cb] via [Environ.add_constant], so the check can
+       run on a worker domain like an opaque one. *)
+    let task () =
+      let () = check_ty env in
+      let j = Typeops.infer env c in
+      match conv_leq env j.uj_type ty with
+      | Result.Ok () -> ()
+      | Result.Error () -> Type_errors.error_actual_type env j ty
+    in
+    let () = deferred_tasks := task :: !deferred_tasks in
+    opac
+  | _ ->
+  let () = check_ty env in
   let body, env = match cb.const_body with
     | Undef _ | Primitive _ | Symbol _ -> None, env
     | Def c -> Some c, env
