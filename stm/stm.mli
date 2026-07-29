@@ -287,3 +287,8 @@ val stm_debug : bool ref
 
 val backup : unit -> document
 val restore : document -> unit
+
+
+(** Batch compilation: refresh the cached initial state after re-targeting
+    the current library in a forked child. *)
+val refresh_initial_state : doc:doc -> unit

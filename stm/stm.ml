@@ -2840,3 +2840,12 @@ let restore d = VCS.restore d
 
 
 (* vim:set foldmethod=marker: *)
+
+
+(* Batch compilation: after re-targeting the current library in a forked
+   child (Declaremods.restart_library), refresh the cached initial document
+   state so that the first sentence unfreezes the re-targeted state rather
+   than the placeholder one recorded by [new_doc]. *)
+let refresh_initial_state ~doc =
+  State.define ~doc ~cache:true ~redefine:true (fun () -> ()) Stateid.initial;
+  Backtrack.record ()
