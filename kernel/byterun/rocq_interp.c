@@ -327,6 +327,7 @@ value rocq_interprete
 #endif
 
   /* Initialisation */
+  rocq_vm_ensure_stack();
   sp = rocq_sp;
   pc = rocq_pc;
   accu = rocq_accu;
@@ -2050,6 +2051,7 @@ value rocq_interprete
 value rocq_push_ra(value code) {
   code_t tcode = Code_val(code);
   print_instr("push_ra");
+  rocq_vm_ensure_stack();
   rocq_sp -= 3;
   rocq_sp[0] = StoreRA(tcode);
   rocq_sp[1] = Val_unit;
@@ -2059,13 +2061,16 @@ value rocq_push_ra(value code) {
 
 value rocq_push_val(value v) {
   print_instr("push_val");
+  rocq_vm_ensure_stack();
   *--rocq_sp = v;
   return Val_unit;
 }
 
 value rocq_push_arguments(value args) {
   int nargs,i;
-  value * sp = rocq_sp;
+  value * sp;
+  rocq_vm_ensure_stack();
+  sp = rocq_sp;
   nargs = Wosize_val(args) - 3;
   CHECK_STACK(nargs);
   rocq_sp -= nargs;
@@ -2076,7 +2081,9 @@ value rocq_push_arguments(value args) {
 
 value rocq_push_vstack(value stk, value max_stack_size) {
   int len,i;
-  value * sp = rocq_sp;
+  value * sp;
+  rocq_vm_ensure_stack();
+  sp = rocq_sp;
   len = Wosize_val(stk);
   CHECK_STACK(len);
   rocq_sp -= len;
