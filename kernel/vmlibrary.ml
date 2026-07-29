@@ -95,6 +95,12 @@ let set_path dp tab =
   let () = assert (DirPath.equal tab.table_dir DirPath.dummy) in
   { tab with table_dir = dp }
 
+(* Re-target an empty table (batch compilation: the placeholder library added
+   no VM code of its own). *)
+let reset_path dp tab =
+  let () = assert (Int.equal tab.table_len 0) in
+  { tab with table_dir = dp }
+
 let create code tab =
   let id = tab.table_len in
   let dp = tab.table_dir in
@@ -131,6 +137,10 @@ let empty = {
 
 let set_path dp lib =
   let local = VmTable.set_path dp lib.local in
+  { lib with local }
+
+let reset_path dp lib =
+  let local = VmTable.reset_path dp lib.local in
   { lib with local }
 
 let add code lib =

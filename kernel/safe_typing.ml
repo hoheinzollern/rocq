@@ -120,6 +120,7 @@ module ParamResolver :
 sig
   type t
   val empty : DirPath.t -> t
+  val reroot : DirPath.t -> t -> t
   val add_delta_resolver : ModPath.t -> Mod_subst.delta_resolver -> t -> t
   val constant_of_delta_kn : t -> KerName.t -> Constant.t
   val mind_of_delta_kn : t -> KerName.t -> MutInd.t
@@ -135,6 +136,8 @@ struct
     root = root;
     data = ModPath.Map.empty;
   }
+
+  let reroot root t = { t with root }
 
   let rec head mp = match mp with
   | MPfile _ | MPbound _ -> mp
@@ -1550,6 +1553,42 @@ let start_library dir senv =
 
     modresolver = Mod_subst.empty_delta_resolver mp;
     paramresolver = ParamResolver.empty dir;
+    revstruct = [];
+    modlabels = Id.Set.empty;
+    objlabels = Id.Set.empty;
+    sections = None;
+    future_cst = HandleMap.empty;
+    univ = Univ.ContextSet.empty;
+    qualities = Sorts.QContextSet.empty;
+    loads = [];
+    local_retroknowledge = [];
+    opaquetab = Opaqueproof.empty_opaquetab;
+  }
+
+(* Batch compilation (require server): re-target the current, still-empty
+   library. Sound by the same reasoning as [start_library] on a state "only
+   composed of Require's": nothing has been declared under the previous
+   library name (revstruct empty, no sections), the required libraries live in
+   [env]/[required], and their delta resolvers in [paramresolver] (which,
+   unlike in [start_library], must be preserved and rerooted). *)
+let restart_library dir senv =
+  let () = match senv.modvariant with
+    | LIBRARY -> ()
+    | _ -> CErrors.anomaly Pp.(str "restart_library: not inside a library")
+  in
+  assert (List.is_empty senv.revstruct);
+  assert (Option.is_empty senv.sections);
+  assert (not (DirPath.is_empty dir));
+  let mp = MPfile dir in
+  let vmtab = Vmlibrary.reset_path dir (Environ.vm_library senv.env) in
+  let env = Environ.set_vm_library vmtab senv.env in
+  mp,
+  { env;
+    modpath = mp;
+    modvariant = LIBRARY;
+    required = senv.required;
+    modresolver = Mod_subst.empty_delta_resolver mp;
+    paramresolver = ParamResolver.reroot dir senv.paramresolver;
     revstruct = [];
     modlabels = Id.Set.empty;
     objlabels = Id.Set.empty;

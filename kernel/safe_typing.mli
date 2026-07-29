@@ -243,6 +243,9 @@ val check_flags_for_library : compiled_library -> safe_transformer0
 
 val start_library : DirPath.t -> ModPath.t safe_transformer
 
+(** Re-target the current, still-empty library (batch compilation). *)
+val restart_library : DirPath.t -> ModPath.t safe_transformer
+
 val export :
   output_native_objects:bool ->
   safe_environment -> DirPath.t ->

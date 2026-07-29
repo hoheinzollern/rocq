@@ -26,6 +26,7 @@ val vm_segment : compiled_library ObjFile.id
 val empty : t
 
 val set_path : DirPath.t -> t -> t
+val reset_path : DirPath.t -> t -> t
 
 val add : to_patch -> t -> t * index
 
