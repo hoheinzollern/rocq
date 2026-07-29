@@ -32,7 +32,10 @@ struct
   let freeze () = !state
   let unfreeze s = state := s
 
+  let drain_hook : (unit -> unit) ref = ref (fun () -> ())
+
   let join ?(except=Future.UUIDSet.empty) () =
+    let () = !drain_hook () in
     let iter i pf = match pf with
     | OpaqueValue _ -> ()
     | OpaqueCertif cert ->
@@ -63,11 +66,99 @@ let set_opaque_disk i (c, priv) t =
 
 let current_opaques = Summary.state
 
+(* Domain-parallel Qed certification (ROCQ_PAR_QED=n): completed opaque proofs
+   are queued and certified concurrently on OCaml domains at join time.
+   [Safe_typing.check_opaque] does not modify the environment; certificates are
+   then filled sequentially. The domain-unsafe hashconsing tables are switched
+   to domain-local mode around the drain. *)
+let par_qed =
+  match Sys.getenv_opt "ROCQ_PAR_QED" with
+  | Some s -> (try max 1 (int_of_string s) with Failure _ -> 1)
+  | None -> 1
+
+type pending_task = {
+  pq_handle : Opaqueproof.opaque_handle;
+  pq_output : Safe_typing.private_constants Entries.proof_output;
+  pq_feedback : Stateid.t option;
+}
+
+let pending_qed : pending_task list ref = ref []
+
+let finish_task i cert fid =
+  let () = Global.fill_opaque cert in
+  let () = Option.iter (fun id -> Feedback.feedback ~id Feedback.Complete) fid in
+  current_opaques :=
+    Opaqueproof.HandleMap.add i (OpaqueCertif (Future.from_val cert)) !current_opaques
+
+let drain_pending () =
+  let tasks = !pending_qed in
+  let () = pending_qed := [] in
+  match tasks with
+  | [] -> ()
+  | tasks ->
+    let env = Global.safe_env () in
+    let arr = Array.of_list tasks in
+    let out = Array.make (Array.length arr) None in
+    let run k =
+      let t = arr.(k) in
+      out.(k) <- Some (Safe_typing.check_opaque env t.pq_handle (t.pq_output))
+    in
+    let () =
+      if par_qed <= 1 || Array.length arr = 1 then Array.iteri (fun k _ -> run k) arr
+      else begin
+        let () = Hashcons.set_dls_mode true in
+        let finally () = Hashcons.set_dls_mode false in
+        Fun.protect ~finally (fun () ->
+            let next = Atomic.make 0 in
+            let worker () =
+              let exns = ref [] in
+              let rec loop () =
+                let k = Atomic.fetch_and_add next 1 in
+                if k < Array.length arr then begin
+                  (try run k with e -> exns := e :: !exns);
+                  loop ()
+                end
+              in
+              let () = loop () in
+              !exns
+            in
+            let doms = List.init (min (par_qed - 1) (Array.length arr - 1))
+                (fun _ -> Domain.spawn worker) in
+            let mine = worker () in
+            let others = List.concat_map Domain.join doms in
+            match List.append mine others with
+            | [] -> ()
+            | e :: _ -> raise e)
+      end
+    in
+    Array.iteri (fun k t ->
+        match out.(k) with
+        | None -> CErrors.anomaly Pp.(str "unchecked parallel Qed task")
+        | Some cert -> finish_task t.pq_handle cert t.pq_feedback)
+      arr
+
+let () = Summary.drain_hook := drain_pending
+
+(* Mid-file readers of the opaque table force a pending handle inline. *)
+let force_pending i =
+  match List.partition (fun t -> Opaqueproof.repr_handle t.pq_handle = Opaqueproof.repr_handle i) !pending_qed with
+  | [], _ -> ()
+  | [t], rest ->
+    let () = pending_qed := rest in
+    let cert = Safe_typing.check_opaque (Global.safe_env ()) t.pq_handle t.pq_output in
+    finish_task t.pq_handle cert t.pq_feedback
+  | _ -> CErrors.anomaly Pp.(str "duplicate pending Qed task")
+
 let declare_defined_opaque ?feedback_id i (body : Safe_typing.private_constants const_entry_body) =
   (* Note that the environment in which the variable is checked it the one when
      the thunk is evaluated, not the one where this function is called. It does
      not matter because the former must be an extension of the latter or
      otherwise the call to Safe_typing would throw an anomaly. *)
+  match (if par_qed > 1 then Future.peek_val body else None) with
+  | Some output ->
+    let () = assert (not @@ Opaqueproof.HandleMap.mem i !current_opaques) in
+    pending_qed := { pq_handle = i; pq_output = output; pq_feedback = feedback_id } :: !pending_qed
+  | None ->
   let proof = Future.chain body begin fun (body, eff) ->
       let cert = Safe_typing.check_opaque (Global.safe_env ()) i (body, eff) in
       let () = Option.iter (fun id -> Feedback.feedback ~id Feedback.Complete) feedback_id in
@@ -91,6 +182,7 @@ let declare_private_opaque opaque =
   current_opaques := Opaqueproof.HandleMap.add i proof !current_opaques
 
 let get_current_opaque i =
+  let () = if par_qed > 1 then force_pending i in
   try
     let pf = Opaqueproof.HandleMap.find i !current_opaques in
     match pf with
@@ -105,6 +197,7 @@ let get_current_opaque i =
   with Not_found -> None
 
 let get_current_constraints i =
+  let () = if par_qed > 1 then force_pending i in
   try
     let pf = Opaqueproof.HandleMap.find i !current_opaques in
     match pf with
