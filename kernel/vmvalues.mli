@@ -12,6 +12,10 @@ open Names
 
 (** Values *)
 
+(** Free the calling thread's VM stack (lazily reallocated on next use).
+    Worker domains call this before terminating. *)
+external release_vm_stack : unit -> unit = "rocq_release_vm_stack"
+
 type values
 type structured_values
 type vm_env

@@ -19,6 +19,11 @@ external init_vm : unit -> unit = "init_rocq_vm"
 
 let _ = init_vm ()
 
+(* Free the calling thread's VM stack (lazily reallocated on next use). Worker
+   domains that may have run the VM call this before terminating so per-thread
+   stacks do not accumulate; it also runs automatically at thread exit. *)
+external release_vm_stack : unit -> unit = "rocq_release_vm_stack"
+
 (******************************************************)
 (* Abstract data types and utility functions **********)
 (******************************************************)

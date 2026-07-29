@@ -362,5 +362,18 @@ let val_of_constr env sigma c =
   let v = val_of_constr env sigma c (fresh_envcache ()) global_table in
   v
 
+(* The global symbol table (a rerooting persistent array, mutated even by
+   reads) and the C interpreter's lazy linking make concurrent VM evaluation
+   from several domains unsafe. Every VM evaluation region — compilation,
+   linking and interpretation, i.e. the body of [Vconv.vm_conv_gen] — runs
+   under this lock. Thread-locality of the interpreter stack itself is handled
+   in C (see byterun/rocq_memory.c). The lock is not reentrant: VM evaluation
+   must not recursively trigger another locked region. *)
+let vm_lock = Mutex.create ()
+
+let with_vm_lock f =
+  let () = Mutex.lock vm_lock in
+  Fun.protect ~finally:(fun () -> Mutex.unlock vm_lock) f
+
 let vm_interp code v env k =
   rocq_interprete code v (get_atom_rel ()) (get_global_data !global_table) env k

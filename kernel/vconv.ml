@@ -225,15 +225,23 @@ let vm_conv_gen (type err) cv_pb sigma env univs t1 t2 =
   else
   let exception Error of err in
   let box = { fail = fun e -> raise (Error e) } in
-  try
-    let (state, check) = univs in
-    let v1 = val_of_constr env sigma t1 in
-    let v2 = val_of_constr env sigma t2 in
-    Result.Ok (pi1 (conv_val env cv_pb (nb_rel env) v1 v2 (state, check, box)))
-  with
-  | NotConvertible -> Result.Error None
-  | Error e -> Result.Error (Some e)
-  | Not_found | Invalid_argument _ | Vmerrors.CompileError _ ->
+  (* The whole VM region (compilation, linking, interpretation — including the
+     lazy applications performed by [conv_val]) runs under the VM lock; the
+     generic-conversion fallback runs outside it. *)
+  let vm_result = Vmsymtable.with_vm_lock begin fun () ->
+    try
+      let (state, check) = univs in
+      let v1 = val_of_constr env sigma t1 in
+      let v2 = val_of_constr env sigma t2 in
+      `Done (Result.Ok (pi1 (conv_val env cv_pb (nb_rel env) v1 v2 (state, check, box))))
+    with
+    | NotConvertible -> `Done (Result.Error None)
+    | Error e -> `Done (Result.Error (Some e))
+    | Not_found | Invalid_argument _ | Vmerrors.CompileError _ -> `Fallback
+  end in
+  match vm_result with
+  | `Done res -> res
+  | `Fallback ->
     warn_bytecode_compiler_failed ();
     Conversion.generic_conv cv_pb ~l2r:false ~evars:sigma.Genlambda.evars_val
       TransparentState.full env univs t1 t2
