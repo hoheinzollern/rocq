@@ -26,6 +26,11 @@ open Environ
 open CClosure
 open Esubst
 
+(* [appr] packs a lifted applicative form [lft](hd v). The wrapper record is
+   stack-allocated at call sites (OxCaml local mode); its fields are [global_]
+   so projections remain ordinary heap values. *)
+type appr = { global_ alft : lift; global_ ahd : fconstr; global_ astk : stack }
+
 let rec is_empty_stack = function
   [] -> true
   | Zupdate _::s -> is_empty_stack s
@@ -378,19 +383,21 @@ let rec ccnv cv_pb l2r infos lft1 lft2 term1 term2 cuniv =
   let fast = fast_test lft1 term1 lft2 term2 in
   if fast then cuniv
   else
-    eqappr cv_pb l2r infos (lft1, (term1,[])) (lft2, (term2,[])) cuniv
+    eqappr cv_pb l2r infos { alft = lft1; ahd = term1; astk = [] } { alft = lft2; ahd = term2; astk = [] } cuniv
 
 (* Conversion between [lft1](hd1 v1) and [lft2](hd2 v2) *)
-and eqappr cv_pb l2r infos (lft1,st1) (lft2,st2) cuniv =
+and eqappr cv_pb l2r infos (a1 @ local) (a2 @ local) cuniv =
   Control.check_for_interrupt ();
   (* First head reduce both terms *)
   let ninfos = infos_with_reds infos.cnv_inf RedFlags.betaiotazeta in
-  let appr1 = whd_stack ninfos infos.lft_tab (fst st1) (snd st1) in
-  let appr2 = whd_stack ninfos infos.rgt_tab (fst st2) (snd st2) in
-  eqwhnf cv_pb l2r infos (lft1, appr1) (lft2, appr2) cuniv
+  let (hd1, v1) = whd_stack ninfos infos.lft_tab a1.ahd a1.astk in
+  let (hd2, v2) = whd_stack ninfos infos.rgt_tab a2.ahd a2.astk in
+  eqwhnf cv_pb l2r infos { alft = a1.alft; ahd = hd1; astk = v1 } { alft = a2.alft; ahd = hd2; astk = v2 } cuniv
 
 (* assumes that appr1 and appr2 are in whnf *)
-and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2) cuniv =
+and eqwhnf cv_pb l2r infos (appr1 @ local) (appr2 @ local) cuniv =
+  let { alft = lft1; ahd = hd1; astk = v1 } = appr1 in
+  let { alft = lft2; ahd = hd2; astk = v2 } = appr2 in
   (** We delay the computation of the lifts that apply to the head of the term
       with [el_stack] inside the branches where they are actually used. *)
   (** Irrelevant terms are guaranteed to be [FIrrelevant], except for [FFlex],
@@ -465,19 +472,19 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
           let ninfos = infos_with_reds infos.cnv_inf RedFlags.betaiotazeta in
           let () = Control.check_for_interrupt () in
           if Conv_oracle.oracle_order oracle l2r (to_er fl1) (to_er fl2) then
-            let appr1 = whd_stack ninfos infos.lft_tab t1 v1 in
-            eqwhnf cv_pb l2r infos (lft1, appr1) appr2 cuniv
+            let (h1, s1) = whd_stack ninfos infos.lft_tab t1 v1 in
+            eqwhnf cv_pb l2r infos { alft = lft1; ahd = h1; astk = s1 } appr2 cuniv
           else
-            let appr2 = whd_stack ninfos infos.rgt_tab t2 v2 in
-            eqwhnf cv_pb l2r infos appr1 (lft2, appr2) cuniv
+            let (h2, s2) = whd_stack ninfos infos.rgt_tab t2 v2 in
+            eqwhnf cv_pb l2r infos appr1 { alft = lft2; ahd = h2; astk = s2 } cuniv
         | Some (t1, v1), None ->
           let all = RedFlags.(red_add_transparent all (red_transparent (info_flags infos.cnv_inf))) in
-          let t1 = whd_stack (infos_with_reds infos.cnv_inf all) infos.lft_tab t1 v1 in
-          eqwhnf cv_pb l2r infos (lft1, t1) appr2 cuniv
+          let (h1, s1) = whd_stack (infos_with_reds infos.cnv_inf all) infos.lft_tab t1 v1 in
+          eqwhnf cv_pb l2r infos { alft = lft1; ahd = h1; astk = s1 } appr2 cuniv
         | None, Some (t2, v2) ->
           let all = RedFlags.(red_add_transparent all (red_transparent (info_flags infos.cnv_inf))) in
-          let t2 = whd_stack (infos_with_reds infos.cnv_inf all) infos.rgt_tab t2 v2 in
-          eqwhnf cv_pb l2r infos appr1 (lft2, t2) cuniv
+          let (h2, s2) = whd_stack (infos_with_reds infos.cnv_inf all) infos.rgt_tab t2 v2 in
+          eqwhnf cv_pb l2r infos appr1 { alft = lft2; ahd = h2; astk = s2 } cuniv
         )
 
     | (FProj (p1,r1,c1), FProj (p2, r2, c2)) ->
@@ -486,11 +493,11 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
          form *)
       (match unfold_projection infos.cnv_inf p1 r1 with
       | Some s1 ->
-        eqappr cv_pb l2r infos (lft1, (c1, (s1 :: v1))) appr2 cuniv
+        eqappr cv_pb l2r infos { alft = lft1; ahd = c1; astk = s1 :: v1 } appr2 cuniv
       | None ->
         match unfold_projection infos.cnv_inf p2 r2 with
         | Some s2 ->
-          eqappr cv_pb l2r infos appr1 (lft2, (c2, (s2 :: v2))) cuniv
+          eqappr cv_pb l2r infos appr1 { alft = lft2; ahd = c2; astk = s2 :: v2 } cuniv
         | None ->
           if Projection.Repr.CanOrd.equal (Projection.repr p1) (Projection.repr p2)
              && compare_stack_shape v1 v2 then
@@ -504,13 +511,13 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
     | (FProj (p1,r1,c1), t2) ->
       begin match unfold_projection infos.cnv_inf p1 r1 with
        | Some s1 ->
-         eqappr cv_pb l2r infos (lft1, (c1, (s1 :: v1))) appr2 cuniv
+         eqappr cv_pb l2r infos { alft = lft1; ahd = c1; astk = s1 :: v1 } appr2 cuniv
        | None ->
          begin match t2 with
           | FFlex fl2 ->
             begin match unfold_ref_with_args infos.cnv_inf infos.rgt_tab fl2 v2 with
-             | Some t2 ->
-               eqappr cv_pb l2r infos appr1 (lft2, t2) cuniv
+             | Some (h2, s2) ->
+               eqappr cv_pb l2r infos appr1 { alft = lft2; ahd = h2; astk = s2 } cuniv
              | None -> raise NotConvertible
             end
           | _ -> raise NotConvertible
@@ -520,13 +527,13 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
     | (t1, FProj (p2,r2,c2)) ->
       begin match unfold_projection infos.cnv_inf p2 r2 with
        | Some s2 ->
-         eqappr cv_pb l2r infos appr1 (lft2, (c2, (s2 :: v2))) cuniv
+         eqappr cv_pb l2r infos appr1 { alft = lft2; ahd = c2; astk = s2 :: v2 } cuniv
        | None ->
          begin match t1 with
           | FFlex fl1 ->
             begin match unfold_ref_with_args infos.cnv_inf infos.lft_tab fl1 v1 with
-             | Some t1 ->
-               eqappr cv_pb l2r infos (lft1, t1) appr2 cuniv
+             | Some (h1, s1) ->
+               eqappr cv_pb l2r infos { alft = lft1; ahd = h1; astk = s1 } appr2 cuniv
              | None -> raise NotConvertible
             end
           | _ -> raise NotConvertible
@@ -567,7 +574,7 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
         let (x1,_ty1,bd1) = destFLambda mk_clos hd1 in
         let infos = push_relevance infos x1 in
         eqappr CONV l2r infos
-          (el_lift lft1, (bd1, [])) (el_lift lft2, (hd2, eta_expand_stack infos.cnv_inf x1 v2)) cuniv
+          { alft = el_lift lft1; ahd = bd1; astk = [] } { alft = el_lift lft2; ahd = hd2; astk = eta_expand_stack infos.cnv_inf x1 v2 } cuniv
     | (_, FLambda _) ->
         let () = match v2 with
         | [] -> ()
@@ -577,7 +584,7 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
         let (x2,_ty2,bd2) = destFLambda mk_clos hd2 in
         let infos = push_relevance infos x2 in
         eqappr CONV l2r infos
-          (el_lift lft1, (hd1, eta_expand_stack infos.cnv_inf x2 v1)) (el_lift lft2, (bd2, [])) cuniv
+          { alft = el_lift lft1; ahd = hd1; astk = eta_expand_stack infos.cnv_inf x2 v1 } { alft = el_lift lft2; ahd = bd2; astk = [] } cuniv
 
     (* only one constant, defined var or defined rel *)
     | (FFlex fl1, c2)      ->
@@ -588,15 +595,15 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
               reduction, so instead of repeatedly performing small-step
               unfoldings, we perform reduction with all flags on. *)
             let all = RedFlags.(red_add_transparent all (red_transparent (info_flags infos.cnv_inf))) in
-            let r1 = whd_stack (infos_with_reds infos.cnv_inf all) infos.lft_tab def1 v1 in
-            eqwhnf cv_pb l2r infos (lft1, r1) appr2 cuniv
+            let (h1, s1) = whd_stack (infos_with_reds infos.cnv_inf all) infos.lft_tab def1 v1 in
+            eqwhnf cv_pb l2r infos { alft = lft1; ahd = h1; astk = s1 } appr2 cuniv
         | None ->
           (match c2 with
            | FConstruct (((ind2,1),u2),_) ->
              let () = assert_reduced_constructor v2 in
              (try
                 let v2, v1 =
-                  eta_expand_ind_stack (info_env infos.cnv_inf) (ind2,u2) hd2 (snd appr1)
+                  eta_expand_ind_stack (info_env infos.cnv_inf) (ind2,u2) hd2 (hd1, v1)
                 in convert_stacks l2r infos lft1 lft2 v1 v2 cuniv
               with Not_found -> raise NotConvertible)
            | _ -> raise NotConvertible)
@@ -607,14 +614,14 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
         | Some (def2, v2) ->
           (** Symmetrical case of above. *)
           let all = RedFlags.(red_add_transparent all (red_transparent (info_flags infos.cnv_inf))) in
-          let r2 = whd_stack (infos_with_reds infos.cnv_inf all) infos.rgt_tab def2 v2 in
-          eqwhnf cv_pb l2r infos appr1 (lft2, r2) cuniv
+          let (h2, s2) = whd_stack (infos_with_reds infos.cnv_inf all) infos.rgt_tab def2 v2 in
+          eqwhnf cv_pb l2r infos appr1 { alft = lft2; ahd = h2; astk = s2 } cuniv
         | None ->
           match c1 with
           | FConstruct (((ind1,1),u1),_) ->
             let () = assert_reduced_constructor v1 in
             (try let v1, v2 =
-                   eta_expand_ind_stack (info_env infos.cnv_inf) (ind1,u1) hd1 (snd appr2)
+                   eta_expand_ind_stack (info_env infos.cnv_inf) (ind1,u1) hd1 (hd2, v2)
                in convert_stacks l2r infos lft1 lft2 v1 v2 cuniv
              with Not_found -> raise NotConvertible)
           | _ -> raise NotConvertible
@@ -635,7 +642,7 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
             let env = info_env infos.cnv_inf in
             let hd1 = eta_expand_ind env pind1 in
             let hd2 = eta_expand_ind env pind2 in
-            eqappr cv_pb l2r infos (lft1,(hd1,v1)) (lft2,(hd2,v2)) cuniv
+            eqappr cv_pb l2r infos { alft = lft1; ahd = hd1; astk = v1 } { alft = lft2; ahd = hd2; astk = v2 } cuniv
       else raise NotConvertible
 
     | (FConstruct (((ind1,j1),u1 as pctor1,args1)), FConstruct (((ind2,j2),u2 as pctor2),args2)) ->
@@ -657,7 +664,7 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
             let env = info_env infos.cnv_inf in
             let hd1 = eta_expand_constructor env pctor1 in
             let hd2 = eta_expand_constructor env pctor2 in
-            eqappr cv_pb l2r infos (lft1,(hd1,v1)) (lft2,(hd2,v2)) cuniv
+            eqappr cv_pb l2r infos { alft = lft1; ahd = hd1; astk = v1 } { alft = lft2; ahd = hd2; astk = v2 } cuniv
       else raise NotConvertible
 
     (* Eta expansion of records *)
@@ -667,7 +674,7 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
       let () = if not @@ Int.equal j1 1 then raise NotConvertible in
       (try
          let v1, v2 =
-            eta_expand_ind_stack (info_env infos.cnv_inf) (ind1,u1) hd1 (snd appr2)
+            eta_expand_ind_stack (info_env infos.cnv_inf) (ind1,u1) hd1 (hd2, v2)
          in convert_stacks l2r infos lft1 lft2 v1 v2 cuniv
        with Not_found -> raise NotConvertible)
 
@@ -677,7 +684,7 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
       let () = if not @@ Int.equal j2 1 then raise NotConvertible in
       (try
          let v2, v1 =
-            eta_expand_ind_stack (info_env infos.cnv_inf) (ind2,u2) hd2 (snd appr1)
+            eta_expand_ind_stack (info_env infos.cnv_inf) (ind2,u2) hd2 (hd1, v1)
          in convert_stacks l2r infos lft1 lft2 v1 v2 cuniv
        with Not_found -> raise NotConvertible)
 
