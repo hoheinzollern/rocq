@@ -77,3 +77,8 @@
   (rocqworker.bc as rocqworker.byte)
   (rocqworker_with_drop.bc as rocqworker_with_drop)
   (rocqnative.exe as rocqnative)))
+
+(executable
+ (name rocqbatch_bin)
+ (modules rocqbatch_bin)
+ (libraries toplevel))
