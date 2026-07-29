@@ -216,7 +216,8 @@ let val_gen v mem ctx o =
     seen = LargeArray.make (LargeArray.length mem) [];
   }
   in
-  val_gen v mem ctx o
+  Fun.protect ~finally:(fun () -> LargeArray.release mem.seen [])
+    (fun () -> val_gen v mem ctx o)
 
 let print_frame = function
 | CtxType t -> t

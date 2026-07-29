@@ -75,44 +75,95 @@ sig
   val make : int -> 'a -> 'a t
   val get : 'a t -> int -> 'a
   val set : 'a t -> int -> 'a -> unit
+  (* Return the buffer to the per-domain pool, clearing it with the given
+     value. The buffer must not be used afterwards. *)
+  val release : 'a t -> 'a -> unit
 end =
 struct
 
   let max_length = Sys.max_array_length
 
-  type 'a t = 'a array array * 'a array
+  type 'a t = {
+    chunks : 'a array array;
+    rest : 'a array;
+    len : int;
+  }
   (** Invariants:
-      - All subarrays of the left array have length [max_length].
-      - The right array has length < [max_length].
-  *)
+      - All arrays in [chunks] have length [max_length].
+      - [rest] is shorter than [max_length].
+      - [len] <= capacity = max_length * |chunks| + |rest|.
+      Unmarshalling allocates three graph-sized buffers per segment (~99% of
+      rocqchk's allocation); buffers are pooled per domain and reused. Their
+      capacity may exceed the logical [len]. *)
 
-  let empty = [||], [||]
+  let empty = { chunks = [||]; rest = [||]; len = 0 }
 
-  let length (vl, vr) =
-    (max_length * Array.length vl) + Array.length vr
+  let length t = t.len
+
+  let capacity t = max_length * Array.length t.chunks + Array.length t.rest
+
+  (* Retired buffers, type-erased. Every user stores boxed values in generic
+     (pointer) arrays, so reusing a buffer at another element type is
+     representation-safe; [make] re-fills the used prefix with the caller's
+     default, and [release] clears the whole buffer to avoid retention. *)
+  let pool : Obj.t t list ref Domain.DLS.key =
+    Domain.DLS.new_key (fun () -> ref [])
+
+  let fill_prefix t n x =
+    let k = n / max_length in
+    let r = n mod max_length in
+    for i = 0 to k - 1 do Array.fill t.chunks.(i) 0 max_length x done;
+    if r > 0 then begin
+      if k < Array.length t.chunks then Array.fill t.chunks.(k) 0 r x
+      else Array.fill t.rest 0 r x
+    end
 
   let make n x =
-    let k = n / max_length in
-    let r = n mod max_length in
-    let vl = Array.init k (fun _ -> Array.make max_length x) in
-    let vr = Array.make r x in
-    (vl, vr)
+    let p = Domain.DLS.get pool in
+    let rec pick acc = function
+      | [] -> None
+      | b :: bs ->
+        if capacity b >= n then begin p := List.rev_append acc bs; Some b end
+        else pick (b :: acc) bs
+    in
+    match pick [] !p with
+    | Some b ->
+      let t : 'a t = Obj.magic b in
+      let t = { t with len = n } in
+      let () = fill_prefix t n x in
+      t
+    | None ->
+      let k = n / max_length in
+      let r = n mod max_length in
+      let chunks = Array.init k (fun _ -> Array.make max_length x) in
+      let rest = Array.make r x in
+      { chunks; rest; len = n }
 
-  let get (vl, vr) n =
-    let k = n / max_length in
-    let r = n mod max_length in
-    let len = Array.length vl in
-    if k < len then vl.(k).(r)
-    else if k == len then vr.(r)
-    else invalid_arg "index out of bounds"
+  let release t x =
+    if capacity t > 0 then begin
+      (* Slots beyond [len] still hold dummies from earlier releases, so
+         clearing the used prefix suffices to avoid retention. *)
+      let () = fill_prefix t t.len x in
+      let p = Domain.DLS.get pool in
+      let l = (Obj.magic t : Obj.t t) :: !p in
+      let l = List.sort (fun a b -> compare (capacity b) (capacity a)) l in
+      let rec take k = function [] -> [] | x :: xs -> if k = 0 then [] else x :: take (k-1) xs in
+      p := take 3 l
+    end
 
-  let set (vl, vr) n x =
+  let get t n =
+    if n < 0 || n >= t.len then invalid_arg "index out of bounds";
     let k = n / max_length in
     let r = n mod max_length in
-    let len = Array.length vl in
-    if k < len then vl.(k).(r) <- x
-    else if k == len then vr.(r) <- x
-    else invalid_arg "index out of bounds"
+    if k < Array.length t.chunks then t.chunks.(k).(r)
+    else t.rest.(r)
+
+  let set t n x =
+    if n < 0 || n >= t.len then invalid_arg "index out of bounds";
+    let k = n / max_length in
+    let r = n mod max_length in
+    if k < Array.length t.chunks then t.chunks.(k).(r) <- x
+    else t.rest.(r) <- x
 
 end
 
@@ -508,7 +559,9 @@ let instantiate (p, mem) =
     | Float64 _
     | String _ -> ()
   done;
-  get_data p
+  let root = get_data p in
+  let () = LargeArray.release ans (Obj.repr 0) in
+  root
 
 let instantiate pmem : Obj.t =
   NewProfile.profile "instantiate" (fun () -> instantiate pmem) ()

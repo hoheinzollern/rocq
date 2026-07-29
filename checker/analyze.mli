@@ -19,6 +19,7 @@ sig
   val make : int -> 'a -> 'a t
   val get : 'a t -> int -> 'a
   val set : 'a t -> int -> 'a -> unit
+  val release : 'a t -> 'a -> unit
 end
 (** A data structure similar to arrays but allowing to overcome the 2^22 length
     limitation on 32-bit architecture. *)

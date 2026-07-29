@@ -327,7 +327,9 @@ let marshal_in_segment (type a) ~validate ~value ~(segment : a ObjFile.segment) 
         CErrors.user_err (str "Corrupted file " ++ quote (str f))
     in
     let () = Validate.validate value v in
+    let (_, pmem) = v in
     let v = Analyze.instantiate v in
+    let () = Analyze.LargeArray.release pmem (Analyze.Struct (-1, [||])) in
     Obj.obj v
   else
     System.marshal_in f ch)
@@ -338,52 +340,113 @@ let library_seg : library_disk ObjFile.id = ObjFile.make_id "library"
 let opaques_seg : seg_proofs ObjFile.id = ObjFile.make_id "opaques"
 let vm_seg = Vmlibrary.vm_segment
 
-let intern_from_file ~intern_mode ~enable_VM (dir, f) =
+(* Split interning (parallel-import experiment): [intern_summary] reads only
+   the cheap summary segment during sequential dependency discovery;
+   [intern_body] reads and validates the heavy segments and is safe to run on
+   worker domains (pure reads, no hashcons, no printing, no global state);
+   [finish_intern] performs the mutable registrations on the main domain. *)
+
+type pending_intern = {
+  pfile : string;
+  psd : summary_disk;
+  pvalidate : bool;
+}
+
+let intern_summary ~intern_mode (dir, f) =
   let validate = intern_mode <> Dep in
-  Flags.if_verbose chk_pp (str"[intern "++str f++str" ...");
-  let (sd,md,table,vmlib,digest) =
+  Flags.if_verbose chk_pp (str"[summary "++str f++str" ...");
+  let sd =
     try
-      (* First pass to read the metadata of the file *)
       let ch = System.with_magic_number_check raw_intern_library f in
       let seg_sd = ObjFile.get_segment ch ~segment:summary_seg in
-      let seg_md = ObjFile.get_segment ch ~segment:library_seg in
-      let seg_opaque = ObjFile.get_segment ch ~segment:opaques_seg in
-      let seg_vmlib = ObjFile.get_segment ch ~segment:vm_seg in
       let () = ObjFile.close_in ch in
-      (* Actually read the data *)
       let ch = open_in_bin f in
-
       let sd = marshal_in_segment ~validate ~value:Values.v_libsum ~segment:seg_sd f ch in
-      let md = marshal_in_segment ~validate ~value:Values.v_lib ~segment:seg_md f ch in
-      let table = marshal_in_segment ~validate ~value:Values.v_opaquetable ~segment:seg_opaque f ch in
-      let vmlib = if enable_VM
-        then marshal_in_segment ~validate ~value:Values.v_vmlib ~segment:seg_vmlib f ch
-        else Vmlibrary.(export (set_path dir empty))
-      in
-      (* Verification of the final checksum *)
       let () = close_in ch in
       let () = System.check_caml_version ~caml:sd.md_ocaml ~file:f in
       if dir <> sd.md_name then
         CErrors.user_err
           (name_clash_message dir sd.md_name f);
       Flags.if_verbose chk_pp (str" done]" ++ fnl ());
-      let digest =
-        Safe_typing.Dvo_or_vi seg_md.hash in
-      sd,md,table,vmlib,digest
+      sd
     with e -> Flags.if_verbose chk_pp (str" failed!]" ++ fnl ()); raise e in
   depgraph := LibraryMap.add sd.md_name sd.md_deps !depgraph;
+  { pfile = f; psd = sd; pvalidate = validate }
+
+let intern_body ~enable_VM dir { pfile = f; pvalidate = validate; _ } =
+  let ch = System.with_magic_number_check raw_intern_library f in
+  let seg_md = ObjFile.get_segment ch ~segment:library_seg in
+  let seg_opaque = ObjFile.get_segment ch ~segment:opaques_seg in
+  let seg_vmlib = ObjFile.get_segment ch ~segment:vm_seg in
+  let () = ObjFile.close_in ch in
+  let ch = open_in_bin f in
+  let md = marshal_in_segment ~validate ~value:Values.v_lib ~segment:seg_md f ch in
+  let table = marshal_in_segment ~validate ~value:Values.v_opaquetable ~segment:seg_opaque f ch in
+  let vmlib = if enable_VM
+    then marshal_in_segment ~validate ~value:Values.v_vmlib ~segment:seg_vmlib f ch
+    else Vmlibrary.(export (set_path dir empty))
+  in
+  let () = close_in ch in
+  let digest = Safe_typing.Dvo_or_vi seg_md.hash in
+  (md, table, vmlib, digest)
+
+let finish_intern dir { pfile = f; psd = sd; _ } (md, table, vmlib, digest) =
+  ignore dir;
   opaque_tables := LibraryMap.add sd.md_name table !opaque_tables;
   mk_library sd md f table digest (Vmlibrary.inject vmlib)
 
-let intern_from_file ~intern_mode ~enable_VM dirf : library_t =
-  NewProfile.profile "intern_from_file"
-    ~args:(fun () -> [("name", `String (DirPath.to_string (fst dirf)))])
-    (fun () -> intern_from_file ~intern_mode ~enable_VM dirf)
-    ()
+let par_jobs =
+  match Sys.getenv_opt "ROCQCHK_PAR" with
+  | Some s -> (try max 1 (int_of_string s) with Failure _ -> 1)
+  | None -> 1
+
+(* Read the heavy segments of all discovered libraries, on [par_jobs] domains.
+   Finalization (mutable registrations) stays sequential, in dependency order. *)
+let parallel_intern_bodies ~enable_VM (needed : (DirPath.t * pending_intern) list) =
+  let arr = Array.of_list needed in
+  let out = Array.make (Array.length arr) None in
+  let run i =
+    let (dir, p) = arr.(i) in
+    out.(i) <- Some (intern_body ~enable_VM dir p)
+  in
+  let () =
+    if par_jobs <= 1 || Array.length arr <= 1 then
+      Array.iteri (fun i _ -> run i) arr
+    else begin
+      let () = Hashcons.set_dls_mode true in
+      let finally () = Hashcons.set_dls_mode false in
+      let next = Atomic.make 0 in
+      let worker () =
+        let exns = ref [] in
+        let rec loop () =
+          let i = Atomic.fetch_and_add next 1 in
+          if i < Array.length arr then begin
+            (try run i with e -> exns := e :: !exns);
+            loop ()
+          end
+        in
+        let () = loop () in
+        !exns
+      in
+      let exns = Fun.protect ~finally (fun () ->
+          let doms = List.init (par_jobs - 1) (fun _ -> Domain.spawn worker) in
+          let mine = worker () in
+          let others = List.concat_map Domain.join doms in
+          List.append mine others)
+      in
+      match exns with
+      | [] -> ()
+      | e :: _ -> raise e
+    end
+  in
+  Array.to_list (Array.mapi (fun i (dir, p) ->
+      match out.(i) with
+      | Some body -> dir, finish_intern dir p body
+      | None -> assert false) arr)
 
 (* Read a compiled library and all dependencies, in reverse order.
    Do not include files that are already in the context. *)
-let rec intern_library ~intern_mode ~enable_VM seen (dir, f) needed =
+let rec intern_library ~intern_mode seen (dir, f) needed =
   if LibrarySet.mem dir seen then failwith "Recursive dependencies!";
   (* Look if in the current logical environment *)
   try let _ = find_library dir in needed
@@ -392,13 +455,13 @@ let rec intern_library ~intern_mode ~enable_VM seen (dir, f) needed =
   if List.mem_assoc_f DirPath.equal dir needed then needed
   else
     (* [dir] is an absolute name which matches [f] which must be in loadpath *)
-    let m = intern_from_file ~intern_mode ~enable_VM (dir,f) in
+    let p = intern_summary ~intern_mode (dir,f) in
     let seen' = LibrarySet.add dir seen in
     let deps =
-      Array.map (fun (d,_) -> try_locate_absolute_library d) m.library_deps
+      Array.map (fun (d,_) -> try_locate_absolute_library d) p.psd.md_deps
     in
     let intern_mode = match intern_mode with Rec -> Rec | Root | Dep -> Dep in
-    (dir,m) :: Array.fold_right (intern_library ~intern_mode ~enable_VM seen') deps needed
+    (dir,p) :: Array.fold_right (intern_library ~intern_mode seen') deps needed
 
 (* Compute the reflexive transitive dependency closure *)
 let rec fold_deps seen ff (dir,f) (s,acc) =
@@ -426,9 +489,11 @@ let recheck_library senv ~norec ~admit ~check =
   let ml = List.map try_locate_qualified_library check in
   let nrl = List.map try_locate_qualified_library norec in
   let al =  List.map try_locate_qualified_library admit in
-  let needed = List.fold_right (intern_library ~intern_mode:Rec ~enable_VM LibrarySet.empty) ml [] in
-  let needed = List.fold_right (intern_library ~intern_mode:Root ~enable_VM LibrarySet.empty) nrl needed in
+  let needed = List.fold_right (intern_library ~intern_mode:Rec LibrarySet.empty) ml [] in
+  let needed = List.fold_right (intern_library ~intern_mode:Root LibrarySet.empty) nrl needed in
   let needed = List.rev needed in
+  (* Heavy segment reads + validation, parallel across domains (ROCQCHK_PAR) *)
+  let needed = parallel_intern_bodies ~enable_VM needed in
   (* first compute the closure of norec, remove closure of check,
      add closure of admit, and finally remove norec and check *)
   let nochk = fold_deps_list LibrarySet.add nrl LibrarySet.empty in
