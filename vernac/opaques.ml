@@ -76,6 +76,22 @@ let par_qed =
   | Some s -> (try max 1 (int_of_string s) with Failure _ -> 1)
   | None -> 1
 
+(* Under rocqbatch, the parent exports its live child count (rewritten on every
+   spawn/reap); read it at drain time and only claim the slots the file-level
+   scheduler cannot fill — our own slot plus any idle ones. Static ROCQ_PAR_QED
+   remains the ceiling and the fallback outside rocqbatch. *)
+let effective_par () =
+  match Sys.getenv_opt "ROCQBATCH_WIDTH_FILE", Sys.getenv_opt "ROCQBATCH_JOBS" with
+  | Some wf, Some js ->
+    (try
+       let ic = open_in wf in
+       let width = int_of_string (String.trim (input_line ic)) in
+       let () = close_in ic in
+       let jobs = int_of_string js in
+       max 1 (min par_qed (jobs - width + 1))
+     with Sys_error _ | End_of_file | Failure _ -> par_qed)
+  | _ -> par_qed
+
 type pending_task = {
   pq_handle : Opaqueproof.opaque_handle;
   pq_output : Safe_typing.private_constants Entries.proof_output;
@@ -103,8 +119,9 @@ let drain_pending () =
       let t = arr.(k) in
       out.(k) <- Some (Safe_typing.check_opaque env t.pq_handle (t.pq_output))
     in
+    let par = effective_par () in
     let () =
-      if par_qed <= 1 || Array.length arr = 1 then Array.iteri (fun k _ -> run k) arr
+      if par <= 1 || Array.length arr = 1 then Array.iteri (fun k _ -> run k) arr
       else begin
         let () = Hashcons.set_dls_mode true in
         let finally () = Hashcons.set_dls_mode false in
@@ -122,8 +139,10 @@ let drain_pending () =
               let () = loop () in
               !exns
             in
-            let doms = List.init (min (par_qed - 1) (Array.length arr - 1))
-                (fun _ -> Domain.spawn worker) in
+            let doms = List.init (min (par - 1) (Array.length arr - 1))
+                (fun _ -> Domain.spawn (fun () ->
+                     (* free the domain's C-level VM stack on the way out *)
+                     Fun.protect ~finally:Vmvalues.release_vm_stack worker)) in
             let mine = worker () in
             let others = List.concat_map Domain.join doms in
             match List.append mine others with
