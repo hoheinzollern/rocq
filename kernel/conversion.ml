@@ -374,6 +374,47 @@ let assert_reduced_constructor s =
     CErrors.anomaly Pp.(str "conversion was given unreduced term (FConstruct).")
 
 (* Conversion between  [lft1]term1 and [lft2]term2 *)
+(* Courant-Leroy-style bounded branch exploration (arXiv:2510.18418). At the
+   same-head choice point, the argument-wise shortcut and the oracle's
+   unfolding order are fixed heuristics that can run away arbitrarily before
+   backtracking. Under ROCQ_CONV_BUDGET=<n>, the heuristic branch runs under a
+   step budget and yields to the alternative branch on exhaustion, with
+   geometrically growing budgets (restart-based dovetailing; abandoned
+   attempts keep their fconstr reduction work, so restarts are cheap). Sound
+   and complete: budgets only reorder the exploration of complete strategies.
+   Unset or 0 keeps the stock behaviour on an untouched code path. Only the
+   outermost choice point dovetails; nested ones run the stock heuristic under
+   the outer ticks. The counter is domain-racy by design: it only influences
+   strategy choice, never verdicts. *)
+exception BudgetExhausted
+
+(* Domain-local so that concurrent conversions (parallel Qed drains) cannot
+   observe each other's budget scopes: a foreign budget hitting zero would
+   raise BudgetExhausted inside a conversion that has no dovetailing handler. *)
+let conv_budget : int ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref (-1))
+
+let initial_conv_budget =
+  match Sys.getenv_opt "ROCQ_CONV_BUDGET" with
+  | Some s -> (try max 0 (int_of_string s) with Failure _ -> 0)
+  | None -> 0
+
+let conv_tick () =
+  let budget = Domain.DLS.get conv_budget in
+  let b = !budget in
+  if b = 0 then raise BudgetExhausted
+  else if b > 0 then budget := b - 1
+
+let with_budget k f =
+  let budget = Domain.DLS.get conv_budget in
+  let saved = !budget in
+  let start = if saved < 0 then k else min k saved in
+  let () = budget := start in
+  let restore () =
+    let consumed = start - max 0 !budget in
+    budget := if saved < 0 then -1 else max 0 (saved - consumed)
+  in
+  Fun.protect ~finally:restore f
+
 let rec ccnv cv_pb l2r infos lft1 lft2 term1 term2 cuniv =
   let fast = fast_test lft1 term1 lft2 term2 in
   if fast then cuniv
@@ -383,6 +424,7 @@ let rec ccnv cv_pb l2r infos lft1 lft2 term1 term2 cuniv =
 (* Conversion between [lft1](hd1 v1) and [lft2](hd2 v2) *)
 and eqappr cv_pb l2r infos (lft1,st1) (lft2,st2) cuniv =
   Control.check_for_interrupt ();
+  conv_tick ();
   (* First head reduce both terms *)
   let ninfos = infos_with_reds infos.cnv_inf RedFlags.betaiotazeta in
   let appr1 = whd_stack ninfos infos.lft_tab (fst st1) (snd st1) in
@@ -437,6 +479,73 @@ and eqwhnf cv_pb l2r infos (lft1, (hd1, v1) as appr1) (lft2, (hd2, v2) as appr2)
           raise NotConvertible
 
     (* 2 constants, 2 local defined vars or 2 defined rels *)
+    (* Bounded dovetailing variant: only at the outermost choice point, only
+       when ROCQ_CONV_BUDGET is set. The next clause is the stock behaviour. *)
+    | (FFlex fl1, FFlex fl2) when initial_conv_budget > 0 && !(Domain.DLS.get conv_budget) < 0 ->
+      let attempt () =
+        let nargs = same_args_size v1 v2 in
+        let cuniv = conv_table_key infos ~nargs fl1 fl2 cuniv in
+        let () = if irr_flex infos.cnv_inf fl1 then raise NotConvertible (* trigger the fallback *) in
+        let mask = if infos.cnv_typ then match fl1 with
+        | ConstKey _ -> get_ref_mask infos.cnv_inf infos.lft_tab fl1
+        | RelKey _ | VarKey _ -> [||]
+        else [||]
+        in
+        convert_stacks ~mask l2r infos lft1 lft2 v1 v2 cuniv
+      in
+      let fallback ~flip () =
+        let r1 = unfold_ref_with_args infos.cnv_inf infos.lft_tab fl1 v1 in
+        let r2 = unfold_ref_with_args infos.cnv_inf infos.rgt_tab fl2 v2 in
+        match r1, r2 with
+        | None, None -> raise NotConvertible
+        | Some (t1, v1), Some (t2, v2) ->
+          let oracle = CClosure.oracle_of_infos infos.cnv_inf in
+          let to_er fl =
+            match fl with
+            | ConstKey (c, _) -> Some (Conv_oracle.EvalConstRef c)
+            | VarKey id -> Some (Conv_oracle.EvalVarRef id)
+            | RelKey _ -> None
+          in
+          let ninfos = infos_with_reds infos.cnv_inf RedFlags.betaiotazeta in
+          let () = Control.check_for_interrupt () in
+          if Conv_oracle.oracle_order oracle l2r (to_er fl1) (to_er fl2) <> flip then
+            let appr1 = whd_stack ninfos infos.lft_tab t1 v1 in
+            eqwhnf cv_pb l2r infos (lft1, appr1) appr2 cuniv
+          else
+            let appr2 = whd_stack ninfos infos.rgt_tab t2 v2 in
+            eqwhnf cv_pb l2r infos appr1 (lft2, appr2) cuniv
+        | Some (t1, v1), None ->
+          let all = RedFlags.(red_add_transparent all (red_transparent (info_flags infos.cnv_inf))) in
+          let t1 = whd_stack (infos_with_reds infos.cnv_inf all) infos.lft_tab t1 v1 in
+          eqwhnf cv_pb l2r infos (lft1, t1) appr2 cuniv
+        | None, Some (t2, v2) ->
+          let all = RedFlags.(red_add_transparent all (red_transparent (info_flags infos.cnv_inf))) in
+          let t2 = whd_stack (infos_with_reds infos.cnv_inf all) infos.rgt_tab t2 v2 in
+          eqwhnf cv_pb l2r infos appr1 (lft2, t2) cuniv
+      in
+      let rec explore k =
+        match with_budget k attempt with
+        | cuniv -> cuniv
+        (* The attempt ran to completion and failed: genuine, so the stock
+           semantics apply — unbounded fallback decides. *)
+        | exception (NotConvertible | NotConvertibleTrace _) -> fallback ~flip:false ()
+        | exception BudgetExhausted ->
+          (* The attempt was ABANDONED, not refuted. A NotConvertible from the
+             fallback is now inconclusive — e.g. both heads opaque under the
+             current transparency (None/None: nothing to unfold) while the
+             abandoned argument comparison would have succeeded with more
+             budget. Only success is authoritative here; every other outcome
+             grows the budget and retries. *)
+          match with_budget (2 * k) (fallback ~flip:false) with
+          | cuniv -> cuniv
+          | exception (BudgetExhausted | NotConvertible | NotConvertibleTrace _) ->
+            match with_budget (2 * k) (fallback ~flip:true) with
+            | cuniv -> cuniv
+            | exception (BudgetExhausted | NotConvertible | NotConvertibleTrace _) ->
+              explore (8 * k)
+      in
+      explore initial_conv_budget
+
     | (FFlex fl1, FFlex fl2) ->
       (try
          let nargs = same_args_size v1 v2 in
