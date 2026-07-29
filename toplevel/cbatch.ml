@@ -125,6 +125,19 @@ let batch_run (bopts, stm_opts) ~opts injections =
   let pending = ref files in
   let running = ref [] in
   let failed = ref [] in
+  (* Adaptive nested parallelism: children read the current scheduler width at
+     Qed-drain time (see Opaques) and only spawn domains for slots the file
+     level cannot fill. *)
+  let width_file = Filename.temp_file "rocqbatch_width" ".txt" in
+  let () = Unix.putenv "ROCQBATCH_WIDTH_FILE" width_file in
+  let () = Unix.putenv "ROCQBATCH_JOBS" (string_of_int bopts.jobs) in
+  let write_width () =
+    try
+      let oc = open_out width_file in
+      let () = output_string oc (string_of_int (List.length !running)) in
+      close_out oc
+    with Sys_error _ -> ()
+  in
   let is_ready f =
     match Hashtbl.find_opt deps f with
     | None -> true
@@ -137,6 +150,7 @@ let batch_run (bopts, stm_opts) ~opts injections =
         pending := List.filter (fun g -> g <> f) !pending;
         let pid = spawn f in
         running := (pid, f) :: !running;
+        write_width ();
         fill ()
       | None -> ()
   in
@@ -148,6 +162,7 @@ let batch_run (bopts, stm_opts) ~opts injections =
       | None -> ()
       | Some f ->
         running := List.remove_assoc pid !running;
+        write_width ();
         (match status with
          | Unix.WEXITED 0 ->
            Hashtbl.replace completed f ();
