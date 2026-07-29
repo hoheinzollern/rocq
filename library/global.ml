@@ -215,6 +215,7 @@ let mind_of_delta_kn kn =
 (** Operations on libraries *)
 
 let start_library dir = globalize (Safe_typing.start_library dir)
+let restart_library dir = globalize (Safe_typing.restart_library dir)
 let export ~output_native_objects s =
   Safe_typing.export ~output_native_objects (safe_env ()) s
 let import c t d = globalize (Safe_typing.import c t d)

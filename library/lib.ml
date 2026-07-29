@@ -160,6 +160,32 @@ let start_compilation s mp =
   interp_state := initial_stk;
   Nametab.OpenMods.push (Until 1) path (DirOpenModule mp)
 
+(* Batch compilation: re-target the compilation unit. Drops any leaf entries
+   accumulated so far (the shared Require prefix); the file's own Require
+   sentences will re-register their leaves cheaply against the loaded-library
+   cache. *)
+let restart_compilation s mp =
+  let () = match !synterp_state.comp_name with
+    | Some _ -> ()
+    | None -> CErrors.user_err Pp.(str "no compilation unit to restart")
+  in
+  let path = try
+      let prefix, id = Libnames.split_dirpath s in
+      Libnames.make_path prefix id
+    with Failure _ -> CErrors.anomaly Pp.(str "Cannot restart compilation with empty dirpath")
+  in
+  let prefix = Libobject.{ obj_path = path; obj_mp = mp } in
+  let initial_stk = [ CompilingLibrary prefix, [] ] in
+  let st = {
+    comp_name = Some s;
+    path_prefix = prefix;
+    lib_stk = initial_stk;
+  }
+  in
+  synterp_state := st;
+  interp_state := initial_stk;
+  Nametab.OpenMods.push (Until 1) path (DirOpenModule mp)
+
 let end_compilation_checks dir =
   let () = match find_entries_p is_opening_node !interp_state with
     | [] -> ()

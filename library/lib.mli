@@ -160,6 +160,7 @@ module Interp : StagedLibS with type summary = Summary.Interp.frozen
 (** {6 Compilation units } *)
 
 val start_compilation : DirPath.t -> ModPath.t -> unit
+val restart_compilation : Names.DirPath.t -> Names.ModPath.t -> unit
 
 type compilation_result = {
   info : Library_info.t;

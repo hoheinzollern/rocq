@@ -158,6 +158,7 @@ val close_section : unit -> unit
 end
 
 val start_library : library_name -> unit
+val restart_library : Names.DirPath.t -> unit
 
 val end_library :
   output_native_objects:bool -> library_name ->

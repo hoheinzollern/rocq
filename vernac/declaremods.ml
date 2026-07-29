@@ -813,6 +813,12 @@ let start_library dir =
   openmod_syntax_info := Some (default_module_syntax_info mp);
   Lib.start_compilation dir mp
 
+let restart_library dir =
+  let mp = Global.restart_library dir in
+  openmod_info := default_module_info;
+  openmod_syntax_info := Some (default_module_syntax_info mp);
+  Lib.restart_compilation dir mp
+
 let set_openmod_syntax_info info = match !openmod_syntax_info with
   | None -> anomaly Pp.(str "bad init of openmod_syntax_info")
   | Some _ -> openmod_syntax_info := Some info
